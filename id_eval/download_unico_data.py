@@ -23,13 +23,12 @@ from typing import Dict, List, Sequence, Tuple
 from datasets import load_dataset
 
 REPO_ID = "ChicagoHAI/UniCo"
-# The revision whose evaluation splits match the paper's prompt files record for record.
-DEFAULT_REVISION = "9c1391cfaed8cecf529c7d516698615907cf959e"
+# The latest version of the dataset on the Hub.
+DEFAULT_REVISION = "main"
 DEFAULT_OUTPUT_DIR = "./data/unico"
 SPLITS = ("test", "train")
 SPLIT_TO_FILE_SUFFIX = {"test": "eval", "train": "train"}
 DOMAIN_TO_FILE_INFIX = {"symbolic": "", "code": "-code", "nl": "-nl"}
-EXPECTED_NUM_RECORDS_BY_SPLIT = {"test": 13321, "train": 66603}
 
 # These query types are rendered in all three representation forms.
 MULTI_DOMAIN_QUERY_TYPES = (
@@ -115,7 +114,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--revision",
         type=str,
         default=DEFAULT_REVISION,
-        help="Dataset revision (default: the revision used for the paper).",
+        help="Dataset revision, a branch name or a commit hash (default: main, the latest version).",
     )
     return parser.parse_args(argv)
 
@@ -134,9 +133,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             for domain, query_type in list_domain_query_pairs()
         )
         print(f"Split {split}: {num_records} records in total.", flush=True)
-        expected = EXPECTED_NUM_RECORDS_BY_SPLIT[split]
-        if args.revision == DEFAULT_REVISION and num_records != expected:
-            raise ValueError(f"Expected {expected} {split} records, downloaded {num_records}.")
 
 
 if __name__ == "__main__":
