@@ -104,7 +104,8 @@ def main():
                 if current_answer_counts is not None: current_answer_counts[result.correct_options] += 1
                 progress_bar.update(1)
                 progress_this_pass = True
-                if current_answer_counts is not None and current_answer_counts[target_answer_label] >= target_answer_counts[target_answer_label]: break
+                # The target answer is chosen again for every record, so answers interleave.
+                if current_answer_counts is not None: break
             if not progress_this_pass:
                 raise RuntimeError(f"Could not construct enough markov_blanket queries to reach num_examples under query_format={args.query_format}.")
             traversal_pass += 1

@@ -362,6 +362,9 @@ def main():
                 )
                 progress_this_pass = True
                 progress_bar.update(1)
+                # The target answer is chosen again for every record, so answers interleave.
+                if current_answer_counts is not None:
+                    break
 
             if len(records) >= args.num_examples:
                 break

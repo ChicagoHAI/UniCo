@@ -253,12 +253,21 @@ def build_frontdoor_multi_answer(
     outcome: int,
     *,
     option_order_rng,
+    target_num_correct: Optional[int] = None,
 ) -> Optional[FrontdoorResult]:
+    """Sample four candidate sets; with target_num_correct, exactly that many of them are valid frontdoor sets."""
     candidates = enumerate_option_candidates(dag, treatment, outcome)
     if len(candidates) < 4:
         return None
 
-    sampled_options = option_order_rng.sample(candidates, 4)
+    if target_num_correct is None:
+        sampled_options = option_order_rng.sample(candidates, 4)
+    else:
+        valid = [option for option in candidates if option.valid_frontdoor]
+        invalid = [option for option in candidates if not option.valid_frontdoor]
+        if len(valid) < target_num_correct or len(invalid) < 4 - target_num_correct:
+            return None
+        sampled_options = option_order_rng.sample(valid, target_num_correct) + option_order_rng.sample(invalid, 4 - target_num_correct)
     option_order_rng.shuffle(sampled_options)
     return FrontdoorResult(
         query_format="multi_answer",
@@ -284,7 +293,8 @@ def build_frontdoor_query(
     if query_format == "multi_choice":
         return build_frontdoor_multi_choice(dag, treatment, outcome, option_order_rng=option_order_rng, target_answer_label=target_answer_label)
     if query_format == "multi_answer":
-        return build_frontdoor_multi_answer(dag, treatment, outcome, option_order_rng=option_order_rng)
+        target_num_correct = None if target_answer_label is None else int(target_answer_label)
+        return build_frontdoor_multi_answer(dag, treatment, outcome, option_order_rng=option_order_rng, target_num_correct=target_num_correct)
     raise ValueError(f"Unknown query_format: {query_format}")
 
 if __name__ == "__main__":

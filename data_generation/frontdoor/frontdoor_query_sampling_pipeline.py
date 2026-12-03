@@ -10,7 +10,7 @@ import json
 import math
 import os
 import random
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from tqdm import tqdm
 
@@ -36,9 +36,12 @@ from data_generation.frontdoor.frontdoor_query_sampling import (
 )
 from data_generation.dataset_utils.graph_only_balance import (
     BINARY_LABELS,
+    MULTI_ANSWER_LABELS,
     MULTI_CHOICE_LABELS,
+    answer_balance_label,
     compute_target_answer_counts,
     count_answer_labels,
+    select_least_filled_label,
     select_most_underfilled_label,
 )
 
@@ -78,6 +81,15 @@ def enumerate_unique_dags(
 
 MAX_PAIR_RETRIES = 1000
 MAX_FAILED_TARGET_PASSES = 2
+BALANCED_FORMATS = {"binary", "multi_choice", "multi_answer"}
+# multi_answer labels with at least one correct option: each of their questions appears at most once per corpus.
+UNIQUE_QUESTION_LABELS = set(MULTI_ANSWER_LABELS[1:])
+
+
+def multi_answer_question_key(dag, treatment: int, outcome: int, option_results) -> Tuple:
+    """Identify a question by its DAG, its pair, and its four option sets regardless of order."""
+    options = frozenset(tuple(option.frontdoor_variables) for option in option_results)
+    return tuple(sorted(dag.edges())), treatment, outcome, options
 
 
 def _compute_verification_summary(
@@ -108,6 +120,7 @@ def compute_stats(
     balance_mode_effective: str = "exact",
     relaxed_answer_labels: List[str] | None = None,
     num_fallback_examples: int = 0,
+    infeasible_answer_labels: Dict[str, int] | None = None,
 ) -> Dict:
     num_examples = len(records)
     total_edges = sum(record["num_edges"] for record in records)
@@ -146,7 +159,10 @@ def compute_stats(
         stats["balance_mode_effective"] = balance_mode_effective
         stats["relaxed_answer_labels"] = sorted(relaxed_answer_labels or [])
         stats["num_fallback_examples"] = num_fallback_examples
-    if args.query_format in {"binary", "multi_choice"}:
+    if args.query_format == "multi_answer":
+        # Label -> number of records generated when no DAG realized it in MAX_FAILED_TARGET_PASSES passes.
+        stats["infeasible_answer_labels"] = dict(infeasible_answer_labels or {})
+    if args.query_format in BALANCED_FORMATS:
         answer_label_counts = count_answer_labels(records, "frontdoor_result")
         stats["answer_label_counts"] = answer_label_counts
         stats["answer_label_rates"] = {
@@ -179,6 +195,7 @@ def write_outputs(
     balance_mode_effective: str = "exact",
     relaxed_answer_labels: List[str] | None = None,
     num_fallback_examples: int = 0,
+    infeasible_answer_labels: Dict[str, int] | None = None,
 ) -> None:
     jsonl_path = os.path.join(args.output_dir, "triplets", "jsonls", f"{filename}.jsonl")
     stats_path = os.path.join(args.output_dir, "triplets", "stats", f"{filename}.json")
@@ -196,6 +213,7 @@ def write_outputs(
                 balance_mode_effective=balance_mode_effective,
                 relaxed_answer_labels=relaxed_answer_labels,
                 num_fallback_examples=num_fallback_examples,
+                infeasible_answer_labels=infeasible_answer_labels,
             ),
             file_obj,
             indent=2,
@@ -285,6 +303,8 @@ def main():
     num_fallback_examples = 0
     failed_target_passes: Dict[str, int] = {}
     fallback_allow_any_label = False
+    infeasible_answer_labels: Dict[str, int] = {}
+    used_questions = set()
     if args.query_format == "binary":
         target_answer_counts = compute_target_answer_counts(BINARY_LABELS, args.num_examples)
         current_answer_counts = {label: 0 for label in BINARY_LABELS}
@@ -295,6 +315,12 @@ def main():
         failed_target_passes = {label: 0 for label in MULTI_CHOICE_LABELS}
         print(f"  Target multi-choice answer counts: {target_answer_counts}")
         print(f"  Max failed passes before relaxing a target label: {MAX_FAILED_TARGET_PASSES}")
+    elif args.query_format == "multi_answer":
+        # No quotas: every record requests the least-filled label that some DAG can still realize.
+        current_answer_counts = {label: 0 for label in MULTI_ANSWER_LABELS}
+        failed_target_passes = {label: 0 for label in MULTI_ANSWER_LABELS}
+        print(f"  Multi-answer labels (number of correct options): {MULTI_ANSWER_LABELS}")
+        print(f"  Max failed passes before a label is infeasible: {MAX_FAILED_TARGET_PASSES}")
 
     records: List[Dict] = []
     traversal_pass = 0
@@ -304,7 +330,11 @@ def main():
             requested_label = None
             primary_label = None
             pass_uses_fallback = False
-            if current_answer_counts is not None:
+            if args.query_format == "multi_answer":
+                requested_label = select_least_filled_label(
+                    MULTI_ANSWER_LABELS, current_answer_counts, infeasible_answer_labels
+                )
+            elif current_answer_counts is not None:
                 primary_label = select_most_underfilled_label(target_answer_counts, current_answer_counts)
                 if primary_label is None:
                     break
@@ -336,7 +366,7 @@ def main():
                     break
                 if (
                     requested_label is not None
-                    and current_answer_counts is not None
+                    and target_answer_counts is not None
                     and current_answer_counts[requested_label] >= target_answer_counts[requested_label]
                 ):
                     break
@@ -381,6 +411,10 @@ def main():
                     )
                     if candidate_result is None:
                         continue
+                    if requested_label in UNIQUE_QUESTION_LABELS and multi_answer_question_key(
+                        dag, candidate_treatment, candidate_outcome, candidate_result.option_results
+                    ) in used_questions:
+                        continue
 
                     treatment = candidate_treatment
                     outcome = candidate_outcome
@@ -399,7 +433,7 @@ def main():
                 if frontdoor_result.is_abnormal:
                     num_abnormal_so_far += 1
                 if current_answer_counts is not None:
-                    current_answer_counts[frontdoor_result.correct_options] += 1
+                    current_answer_counts[answer_balance_label(args.query_format, frontdoor_result.correct_options)] += 1
                 record_has_naive = has_naive_conditioning(
                     dag,
                     [treatment],
@@ -416,6 +450,10 @@ def main():
                     if requested_label is not None:
                         failed_target_passes[requested_label] = 0
                     failed_target_passes[frontdoor_result.correct_options] = 0
+                if args.query_format == "multi_answer":
+                    failed_target_passes[requested_label] = 0
+                    if requested_label in UNIQUE_QUESTION_LABELS:
+                        used_questions.add(multi_answer_question_key(dag, treatment, outcome, frontdoor_result.option_results))
 
                 frontdoor_result_payload = frontdoor_result.to_json_dict()
                 frontdoor_result_payload.update(verification_summary)
@@ -441,6 +479,14 @@ def main():
             if len(records) >= args.num_examples:
                 break
             if not progress_this_pass:
+                if args.query_format == "multi_answer":
+                    failed_target_passes[requested_label] += 1
+                    if failed_target_passes[requested_label] >= MAX_FAILED_TARGET_PASSES:
+                        infeasible_answer_labels[requested_label] = len(records)
+                        print(f"  Multi-answer label {requested_label} is infeasible after {len(records)} records")
+                    if len(infeasible_answer_labels) < len(MULTI_ANSWER_LABELS):
+                        traversal_pass += 1
+                        continue
                 if args.query_format == "multi_choice":
                     should_retry = False
                     if primary_label is not None:
@@ -482,6 +528,7 @@ def main():
         balance_mode_effective=balance_mode_effective,
         relaxed_answer_labels=sorted(relaxed_answer_labels),
         num_fallback_examples=num_fallback_examples,
+        infeasible_answer_labels=infeasible_answer_labels,
     )
     print("=== Done ===")
 
